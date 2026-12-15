@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "outputDirectory": "public",
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/handler?__path=/api/$1"
+    },
+    {
+      "source": "/shared/core.mjs",
+      "destination": "/api/handler?__path=/shared/core.mjs"
+    }
+  ]
+}

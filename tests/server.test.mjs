@@ -14,6 +14,7 @@ import {
   parseBlockHtml,
   parseBlockExplorerHtml
 } from '../server/parsers.mjs';
+import vercelHandler from '../api/handler.mjs';
 
 test('core city validation covers all 6 Canadian cities', () => {
   for (const c of ['calgary', 'edmonton', 'hamilton', 'mississauga', 'brampton', 'saskatoon']) {
@@ -85,4 +86,27 @@ test('HTML parsers extract buses, trips, blocks, and block explorer DataSets', (
   const parsed = parseBlockExplorerHtml(explorerHtml);
   assert.equal(parsed.groups[0].blockId, '7210504');
   assert.equal(parsed.items[0].tripId, '75675542');
+});
+
+test('Vercel serverless handler routes rewritten /api/cities and /shared/core.mjs', async () => {
+  function mockRes() {
+    let statusCode = 0;
+    let body = '';
+    const headers = {};
+    return {
+      writeHead(s, h) { statusCode = s; Object.assign(headers, h || {}); },
+      end(chunk) { body += chunk ? String(chunk) : ''; },
+      result: () => ({ statusCode, headers, body })
+    };
+  }
+
+  const r1 = mockRes();
+  await vercelHandler({ url: '/api/handler?__path=/api/cities', headers: { host: 'example.vercel.app' } }, r1);
+  assert.equal(r1.result().statusCode, 200);
+  assert.equal(JSON.parse(r1.result().body).cities.length, 6);
+
+  const r2 = mockRes();
+  await vercelHandler({ url: '/api/handler?__path=/shared/core.mjs', headers: { host: 'example.vercel.app' } }, r2);
+  assert.equal(r2.result().statusCode, 200);
+  assert.ok(r2.result().body.includes('export const CITIES'));
 });
