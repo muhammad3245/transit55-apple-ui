@@ -730,6 +730,31 @@ button.list-row:hover { background: var(--fill-2); }
   border: 2px dashed var(--label-2);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }
+.t55-bus-circle.ctrain-201 {
+  background: linear-gradient(180deg, #d82932 0%, #a51820 100%);
+  border: 2px dashed rgba(255, 255, 255, 0.94);
+}
+.t55-bus-circle.ctrain-202 {
+  background: linear-gradient(180deg, #0b71dc 0%, #0054b4 100%);
+  border: 2px dashed rgba(255, 255, 255, 0.94);
+}
+.t55-station-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 3px solid #1c1c1e;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+.t55-station-dot.red  { border-color: #c8232c; }
+.t55-station-dot.blue { border-color: #0071ec; }
+.t55-station-dot.both { border-color: #5e5ce6; }
+
+#ctrain-toggle-btn[aria-pressed="true"] {
+  background: var(--accent-fill) !important;
+  color: #ffffff !important;
+}
 
 /* Liquid Glass Leaflet Controls */
 .leaflet-control-zoom {

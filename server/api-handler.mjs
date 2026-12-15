@@ -7,8 +7,20 @@ import {
   parseBlockHtml,
   parseBlockExplorerHtml
 } from './parsers.mjs';
+import {
+  RED_LINE_STATIONS,
+  BLUE_LINE_STATIONS,
+  getCalgaryMinutesNow,
+  interpolateCTrainTrip,
+  buildMergedStations
+} from './ctrain.mjs';
+import { decodeGtfsRtAlerts } from './gtfs-alerts.mjs';
 
 const UPSTREAM = 'https://transit55.ca';
+const CALGARY_ALERTS_URL = 'https://data.calgary.ca/download/jhgn-ynqj/application%2Foctet-stream';
+
+const ctrainCache = { expiresAt: 0, payload: null };
+const alertsCache = { expiresAt: 0, payload: null };
 
 async function fetchUpstream(pathname, expectJson = false) {
   const url = `${UPSTREAM}${pathname}`;
@@ -55,8 +67,69 @@ export async function handleApiRequest(res, pathname, searchParams) {
     return true;
   }
 
+  // GET /api/ctrain/calgary
+  if (pathname === '/api/ctrain/calgary') {
+    const now = Date.now();
+    if (ctrainCache.payload && now < ctrainCache.expiresAt) {
+      sendJson(res, 200, ctrainCache.payload);
+      return true;
+    }
+    const { minutes, dateStr } = getCalgaryMinutesNow();
+    const [html201, html202] = await Promise.all([
+      fetchUpstream(`/calgary/block_explorer?id=201&date=${dateStr}`, false),
+      fetchUpstream(`/calgary/block_explorer?id=202&date=${dateStr}`, false)
+    ]);
+    const p201 = parseBlockExplorerHtml(html201);
+    const p202 = parseBlockExplorerHtml(html202);
+    const activeTrains = [
+      ...p201.items.map(t => interpolateCTrainTrip('201', t, minutes)).filter(Boolean),
+      ...p202.items.map(t => interpolateCTrainTrip('202', t, minutes)).filter(Boolean)
+    ];
+
+    const payload = {
+      date: dateStr,
+      lines: [
+        { id: '201', name: 'Red Line', color: '#c8232c', path: RED_LINE_STATIONS.map(s => [s.lat, s.lon]) },
+        { id: '202', name: 'Blue Line', color: '#0071ec', path: BLUE_LINE_STATIONS.map(s => [s.lat, s.lon]) }
+      ],
+      stations: buildMergedStations(),
+      activeTrains,
+      scheduledSummary: { line201Trips: p201.items.length, line202Trips: p202.items.length }
+    };
+    ctrainCache.payload = payload;
+    ctrainCache.expiresAt = now + 45000;
+    sendJson(res, 200, payload);
+    return true;
+  }
+
+  // GET /api/alerts/:city
+  let m = pathname.match(/^\/api\/alerts\/([a-z]+)$/);
+  if (m) {
+    const city = m[1];
+    if (!isValidCity(city)) { sendJson(res, 404, { error: 'Unknown city' }); return true; }
+    if (city !== 'calgary') {
+      sendJson(res, 200, { city, alerts: [] });
+      return true;
+    }
+    const now = Date.now();
+    if (alertsCache.payload && now < alertsCache.expiresAt) {
+      sendJson(res, 200, alertsCache.payload);
+      return true;
+    }
+    try {
+      const ab = await fetch(CALGARY_ALERTS_URL, { signal: AbortSignal.timeout(10000) }).then(r => r.arrayBuffer());
+      const alerts = decodeGtfsRtAlerts(Buffer.from(ab));
+      alertsCache.payload = { city, alerts };
+      alertsCache.expiresAt = now + 60000;
+      sendJson(res, 200, alertsCache.payload);
+    } catch (_) {
+      sendJson(res, 200, { city, alerts: [] });
+    }
+    return true;
+  }
+
   // GET /api/map/:city/vehicles
-  let m = pathname.match(/^\/api\/map\/([a-z]+)\/vehicles$/);
+  m = pathname.match(/^\/api\/map\/([a-z]+)\/vehicles$/);
   if (m) {
     const city = m[1];
     if (!isValidCity(city)) { sendJson(res, 404, { error: 'Unknown city' }); return true; }

@@ -14,6 +14,7 @@ const defaultState = {
   garageFilter: 'all',
   routeFilter: '',
   hideGhost: false,
+  showCTrain: true,
   refreshInterval: 30,
   favorites: ['calgary:route:301', 'calgary:route:201'],
   history: []
@@ -23,11 +24,26 @@ let state = { ...defaultState };
 try {
   const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
   state = { ...defaultState, ...raw };
+  const params = new URLSearchParams(location.search);
+  if (params.get('city') && CITY_MAP[params.get('city')]) state.city = params.get('city');
+  if (params.get('route') !== null) state.routeFilter = params.get('route');
+  if (params.get('view') && ['live', 'fleet', 'blocks', 'saved'].includes(params.get('view'))) state.view = params.get('view');
   if (!CITY_MAP[state.city]) state.city = 'calgary';
 } catch (_) {}
 
+function syncUrlParams() {
+  try {
+    const p = new URLSearchParams();
+    p.set('city', state.city);
+    if (state.view && state.view !== 'live') p.set('view', state.view);
+    if (state.routeFilter && state.routeFilter.trim()) p.set('route', state.routeFilter.trim());
+    history.replaceState(null, '', `${location.pathname}?${p.toString()}`);
+  } catch (_) {}
+}
+
 function saveState() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+  syncUrlParams();
 }
 
 const $ = sel => document.querySelector(sel);
@@ -45,14 +61,18 @@ const sheetBody = $('#sheet-body');
 const toastEl = $('#toast');
 
 let livePayload = { vehicles: {}, stats: { total: 0, live: 0, ghost: 0, ontime: 0, early: 0, late: 0, garages: [] }, timestamp: 0, stale: false };
+let ctrainPayload = { lines: [], stations: [], activeTrains: [], scheduledSummary: {} };
+let alertsPayload = [];
 let fleetModelsCache = {};
 let map = null;
 let markerLayer = null;
+let ctrainLayer = null;
 let routePolylineLayer = null;
 let tileLayer = null;
 let countdown = state.refreshInterval;
 let timerId = null;
 let selectedVehicleId = null;
+let followedVehicleId = null;
 
 function showToast(msg) {
   toastEl.textContent = msg;
@@ -104,6 +124,7 @@ function initMap() {
     attribution: '&copy; OpenStreetMap contributors | Live Data: Transit55.ca'
   }).addTo(map);
   markerLayer = window.L.layerGroup().addTo(map);
+  ctrainLayer = window.L.layerGroup().addTo(map);
   routePolylineLayer = window.L.layerGroup().addTo(map);
   map.on('click', () => clearMapSelection());
 }
@@ -159,8 +180,9 @@ function renderMapMarkers(list) {
 }
 
 function clearMapSelection() {
-  if (!selectedVehicleId) return;
+  if (!selectedVehicleId && !followedVehicleId) return;
   selectedVehicleId = null;
+  followedVehicleId = null;
   routePolylineLayer?.clearLayers();
   const dock = $('#map-selection-dock');
   if (dock) {
@@ -168,19 +190,29 @@ function clearMapSelection() {
     dock.innerHTML = '';
   }
   renderMapMarkers(getFilteredVehicles());
+  renderCTrainLayer();
 }
 
 function selectVehicleOnMap(v) {
   selectedVehicleId = v.id;
   renderMapMarkers(getFilteredVehicles());
-  if (v.Shape) drawTripShape(v.Shape);
-  else routePolylineLayer?.clearLayers();
+  renderCTrainLayer();
+  if (v.isCTrain) {
+    drawCTrainLinePolyline(v.Num);
+  } else if (v.Shape) {
+    drawTripShape(v.Shape);
+  } else {
+    routePolylineLayer?.clearLayers();
+  }
 
   const dock = $('#map-selection-dock');
   if (!dock) return;
-  const adh = formatAdherence(v);
+  const adh = v.isCTrain ? { cls: 'early', icon: '○', label: 'Scheduled LRT' } : formatAdherence(v);
   const titleTxt = v.Num && v.Num !== 'NA' ? `Route ${v.Num}${v.Route ? ` · ${v.Route}` : ''}` : `Unit #${v.Bus}`;
-  const subTxt = v.Bus && v.Bus !== 'NA' ? `Unit #${v.Bus}${v.g ? ` · ${v.g}` : ''}` : 'Scheduled (No GPS)';
+  const subTxt = v.isCTrain
+    ? `Next: ${v.nextStation || 'In Transit'} (${v.progressPct ?? 0}%)`
+    : (v.Bus && v.Bus !== 'NA' ? `Unit #${v.Bus}${v.g ? ` · ${v.g}` : ''}` : 'Scheduled (No GPS)');
+  const isFollowing = followedVehicleId === v.id;
 
   dock.innerHTML = `
     <div style="min-width:0;flex:1;">
@@ -191,11 +223,20 @@ function selectVehicleOnMap(v) {
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+      <button id="dock-follow-btn" class="btn ${isFollowing ? 'btn--prominent' : 'btn--tinted'} btn--compact" type="button" style="min-height:34px;padding:0 10px;font-size:12px;">${isFollowing ? 'Following' : 'Follow'}</button>
       <button id="dock-details-btn" class="btn btn--prominent btn--compact" type="button" style="min-height:34px;padding:0 12px;font-size:13px;">Menu</button>
       <button id="dock-close-btn" class="btn btn--icon" type="button" aria-label="Dismiss route preview" style="width:34px;height:34px;min-width:34px;min-height:34px;">×</button>
     </div>
   `;
   dock.classList.remove('hidden');
+  $('#dock-follow-btn').addEventListener('click', () => {
+    followedVehicleId = followedVehicleId === v.id ? null : v.id;
+    if (followedVehicleId && map && Number.isFinite(Number(v.Lat)) && Number.isFinite(Number(v.Lon))) {
+      map.panTo([Number(v.Lat), Number(v.Lon)]);
+      showToast(`Following ${titleTxt}`);
+    }
+    selectVehicleOnMap(v);
+  });
   $('#dock-details-btn').addEventListener('click', () => inspectVehicle(v));
   $('#dock-close-btn').addEventListener('click', clearMapSelection);
 }
@@ -232,6 +273,13 @@ function renderLive() {
   $('#visible-count').textContent = `${filtered.length} shown`;
 
   renderMapMarkers(filtered);
+  renderCTrainLayer();
+  renderAlertsButton();
+  const ctBtn = $('#ctrain-toggle-btn');
+  if (ctBtn) {
+    ctBtn.classList.toggle('hidden', state.city !== 'calgary');
+    ctBtn.setAttribute('aria-pressed', String(state.showCTrain));
+  }
 
   const listSlice = filtered.slice(0, 80);
   $('#vehicles-list').innerHTML = listSlice.length
@@ -253,13 +301,181 @@ function renderLive() {
     : `<div class="list-row t-secondary">No vehicles match the active filters.</div>`;
 }
 
+/* ---------- CTrain Red (201) & Blue (202) Layer + Service Alerts ---------- */
+function drawCTrainLinePolyline(routeNum) {
+  if (!map || !routePolylineLayer) return;
+  routePolylineLayer.clearLayers();
+  const lineDef = (ctrainPayload.lines || []).find(l => l.id === String(routeNum));
+  if (!lineDef) return;
+  const line = window.L.polyline(lineDef.path, { color: lineDef.color, weight: 5, opacity: 0.9 }).addTo(routePolylineLayer);
+  map.fitBounds(line.getBounds(), { padding: [44, 44] });
+}
+
+function inspectCTrainStation(station) {
+  const lineNames = (station.lines || []).map(l => (l === '201' ? '201 Red Line' : '202 Blue Line')).join(' · ');
+  const nearbyTrains = (ctrainPayload.activeTrains || [])
+    .filter(t => (station.lines || []).includes(t.Num))
+    .slice(0, 8);
+  openSheet(
+    `Calgary · CTrain Station`,
+    `${station.name} Station`,
+    `
+      <p class="t-subhead t-secondary" style="margin-top:0;">Served by ${escapeHtml(lineNames)}</p>
+      <div class="list-section-header" style="padding-left:0;">Active Scheduled Trains (${nearbyTrains.length})</div>
+      <div class="list">
+        ${nearbyTrains.length
+          ? nearbyTrains.map(t => `
+              <button class="list-row" type="button" data-open-trip="${escapeHtml(t.Trip)}">
+                <div>
+                  <div class="t-headline">Route ${escapeHtml(t.Num)} · ${escapeHtml(t.Route)}</div>
+                  <div class="t-footnote t-secondary">Approaching ${escapeHtml(t.nextStation)} (${t.progressPct}% complete)</div>
+                </div>
+                <span class="pill pill--early">○ Sched</span>
+              </button>`).join('')
+          : `<div class="list-row t-secondary">No active trains on this corridor right now.</div>`}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${(station.lines || []).map(l => `<button class="btn btn--tinted btn--compact" type="button" data-open-ctrain-blocks="${l}">Explore ${l} Blocks</button>`).join('')}
+      </div>
+    `
+  );
+}
+
+function renderCTrainLayer() {
+  if (!map || !ctrainLayer) return;
+  ctrainLayer.clearLayers();
+  if (state.city !== 'calgary' || !state.showCTrain) return;
+
+  for (const line of ctrainPayload.lines || []) {
+    if (state.routeFilter.trim()) {
+      const q = state.routeFilter.trim().toLowerCase();
+      if (!q.includes(line.id) && !line.name.toLowerCase().includes(q)) continue;
+    }
+    window.L.polyline(line.path, { color: line.color, weight: 3.5, opacity: 0.55, dashArray: '6 4' }).addTo(ctrainLayer);
+  }
+
+  for (const st of ctrainPayload.stations || []) {
+    if (state.routeFilter.trim()) {
+      const q = state.routeFilter.trim().toLowerCase();
+      const matchStation = st.name.toLowerCase().includes(q) || (st.lines || []).some(l => q.includes(l));
+      if (!matchStation) continue;
+    }
+    const cls = st.lines.length > 1 ? 'both' : (st.lines[0] === '201' ? 'red' : 'blue');
+    const icon = window.L.divIcon({
+      className: 't55-bus-icon',
+      iconSize: [14, 14],
+      iconAnchor: [7, 7],
+      html: `<div class="t55-station-dot ${cls}" title="${escapeHtml(st.name)} Station"></div>`
+    });
+    const m = window.L.marker([st.lat, st.lon], { icon, zIndexOffset: 200 });
+    m.on('click', ev => { window.L.DomEvent.stopPropagation(ev); inspectCTrainStation(st); });
+    m.addTo(ctrainLayer);
+  }
+
+  for (const t of ctrainPayload.activeTrains || []) {
+    if (state.routeFilter.trim()) {
+      const tokens = state.routeFilter.split(/[,\s]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+      if (!tokens.some(tok => t.Num === tok || t.Route.toLowerCase().includes(tok))) continue;
+    }
+    const isSel = selectedVehicleId === t.id;
+    const arrowColor = t.Num === '201' ? '#d82932' : '#0b71dc';
+    const arrowHtml = `<div class="t55-bus-arrow" style="transform:rotate(${t.Bearing}deg);color:${arrowColor};"><svg viewBox="0 0 12 9" aria-hidden="true"><path d="M6 0.5 L11.2 8.2 Q6 6.2 0.8 8.2 Z" fill="currentColor" stroke="#ffffff" stroke-width="1.1" stroke-linejoin="round"/></svg></div>`;
+    const icon = window.L.divIcon({
+      className: 't55-bus-icon',
+      iconSize: [52, 52],
+      iconAnchor: [26, 26],
+      html: `<div class="t55-bus-wrap">${arrowHtml}<div class="t55-bus-circle ctrain-${t.Num} ${isSel ? 'selected' : ''}"><span class="t55-bus-unit">LRT</span><span class="t55-bus-route">${t.Num}</span></div></div>`
+    });
+    const m = window.L.marker([t.Lat, t.Lon], { icon, zIndexOffset: isSel ? 900 : 450 });
+    m.on('click', ev => {
+      window.L.DomEvent.stopPropagation(ev);
+      if (selectedVehicleId === t.id) inspectVehicle(t);
+      else selectVehicleOnMap(t);
+    });
+    m.addTo(ctrainLayer);
+  }
+}
+
+async function fetchCTrain() {
+  if (state.city !== 'calgary') {
+    ctrainPayload = { lines: [], stations: [], activeTrains: [] };
+    return renderCTrainLayer();
+  }
+  try {
+    const res = await fetch('/api/ctrain/calgary');
+    if (res.ok) {
+      ctrainPayload = await res.json();
+      renderCTrainLayer();
+    }
+  } catch (_) {}
+}
+
+function renderAlertsButton() {
+  const btn = $('#alerts-btn');
+  if (!btn) return;
+  if (!alertsPayload.length) {
+    btn.classList.add('hidden');
+    return;
+  }
+  const qTokens = state.routeFilter.split(/[,\s]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+  const matching = qTokens.length
+    ? alertsPayload.filter(a => (a.routes || []).some(r => qTokens.includes(String(r).toLowerCase())))
+    : alertsPayload;
+  btn.textContent = qTokens.length && matching.length
+    ? `⚠ ${matching.length} Route Alert${matching.length === 1 ? '' : 's'}`
+    : `⚠ ${alertsPayload.length} Alerts`;
+  btn.classList.remove('hidden');
+}
+
+function openAlertsSheet() {
+  const qTokens = state.routeFilter.split(/[,\s]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+  const list = [...alertsPayload].sort((a, b) => {
+    const aMatch = (a.routes || []).some(r => qTokens.includes(String(r).toLowerCase())) ? 0 : 1;
+    const bMatch = (b.routes || []).some(r => qTokens.includes(String(r).toLowerCase())) ? 0 : 1;
+    return aMatch - bMatch;
+  });
+  openSheet(
+    `${CITY_MAP[state.city].name} · Service Alerts`,
+    `Active Alerts (${list.length})`,
+    list.length
+      ? `<div class="list" style="margin-bottom:0;">${list.map(a => `
+          <div class="list-row" style="flex-direction:column;align-items:flex-start;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${(a.routes || []).slice(0, 6).map(r => `<span class="route-badge" style="min-width:34px;height:22px;font-size:11px;">${escapeHtml(r)}</span>`).join('')}
+              <span class="pill pill--late">${escapeHtml(a.effect)}</span>
+            </div>
+            <div class="t-headline" style="font-size:15px;">${escapeHtml(a.header)}</div>
+            ${a.description && a.description !== a.header ? `<div class="t-footnote t-secondary">${escapeHtml(a.description)}</div>` : ''}
+          </div>`).join('')}</div>`
+      : `<div class="t-secondary">No active service alerts.</div>`
+  );
+}
+
+async function fetchAlerts() {
+  try {
+    const res = await fetch(`/api/alerts/${state.city}`);
+    if (res.ok) {
+      const json = await res.json();
+      alertsPayload = json.alerts || [];
+      renderAlertsButton();
+    }
+  } catch (_) {}
+}
+
 /* ---------- Live Upstream Data Fetchers ---------- */
 async function fetchLiveVehicles() {
   try {
     const res = await fetch(`/api/map/${state.city}/vehicles`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     livePayload = await res.json();
+    if (followedVehicleId && livePayload.vehicles?.[followedVehicleId] && map) {
+      const fv = livePayload.vehicles[followedVehicleId];
+      if (Number.isFinite(Number(fv.Lat)) && Number.isFinite(Number(fv.Lon))) {
+        map.panTo([Number(fv.Lat), Number(fv.Lon)]);
+      }
+    }
     renderLive();
+    renderSaved();
   } catch (err) {
     $('#feed-status-text').textContent = 'Feed unavailable';
     $('#feed-dot').style.background = 'var(--red)';
@@ -294,36 +510,57 @@ function closeSheet() { sheetBackdrop.classList.remove('open'); }
 
 function inspectVehicle(v) {
   const c = CITY_MAP[state.city];
-  const adh = formatAdherence(v);
-  if (v.Shape) drawTripShape(v.Shape);
+  const adh = v.isCTrain ? { cls: 'early', icon: '○', label: 'Scheduled LRT' } : formatAdherence(v);
+  if (v.isCTrain) drawCTrainLinePolyline(v.Num);
+  else if (v.Shape) drawTripShape(v.Shape);
   if (map && Number.isFinite(Number(v.Lat)) && Number.isFinite(Number(v.Lon))) {
     map.panTo([Number(v.Lat), Number(v.Lon)]);
   }
   const fav = isFav('route', v.Num);
+  const isFollowing = followedVehicleId === v.id;
   openSheet(
     `${c.name} · ${c.agency}`,
     v.Num && v.Num !== 'NA' ? `Route ${v.Num} — ${v.Route || ''}` : `Unit #${v.Bus}`,
     `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;">
         <div>
-          <div class="t-headline">${v.Bus !== 'NA' ? `Unit <span class="t-mono">#${escapeHtml(v.Bus)}</span>` : 'Ghost / Scheduled Trip'}</div>
+          <div class="t-headline">${v.isCTrain ? 'CTrain LRV (Schedule-Interpolated)' : (v.Bus !== 'NA' ? `Unit <span class="t-mono">#${escapeHtml(v.Bus)}</span>` : 'Ghost / Scheduled Trip')}</div>
           <div class="t-footnote t-secondary">${escapeHtml(v.Model || 'Model unknown')}${v.g ? ` · Garage ${escapeHtml(v.g)}` : ''}</div>
         </div>
         <span class="pill pill--${adh.cls}">${adh.icon} ${escapeHtml(adh.label)}</span>
       </div>
-      <div class="list" style="margin-bottom:16px;">
+      <div class="list" style="margin-bottom:14px;">
         <div class="list-row"><span class="t-secondary">Block</span><span class="t-mono">${escapeHtml(v.Block || '—')}</span></div>
         <div class="list-row"><span class="t-secondary">Trip ID</span><span class="t-mono">${escapeHtml(v.Trip || '—')}</span></div>
-        <div class="list-row"><span class="t-secondary">Bearing</span><span class="t-mono">${v.Bearing ?? '—'}°</span></div>
+        <div class="list-row"><span class="t-secondary">${v.isCTrain ? 'Next Station' : 'Bearing'}</span><span class="t-mono">${v.isCTrain ? escapeHtml(v.nextStation || '—') : `${v.Bearing ?? '—'}°`}</span></div>
       </div>
+      ${v.Block ? `<div id="placecard-block-preview" class="card" style="padding:12px 14px;margin-bottom:14px;"><span class="t-footnote t-secondary">Loading next trips on Block #${escapeHtml(v.Block)}…</span></div>` : ''}
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         ${v.Trip ? `<button class="btn btn--prominent btn--compact" type="button" data-open-trip="${escapeHtml(v.Trip)}">View Stop Timetable</button>` : ''}
         ${v.Block ? `<button class="btn btn--tinted btn--compact" type="button" data-open-block="${escapeHtml(v.Block)}">View Block</button>` : ''}
+        <button class="btn ${isFollowing ? 'btn--prominent' : 'btn--tinted'} btn--compact" type="button" data-follow-unit="${escapeHtml(v.id)}">${isFollowing ? 'Following' : 'Follow Bus'}</button>
         ${v.Num && v.Num !== 'NA' ? `<button class="btn btn--tinted btn--compact" type="button" data-fav-route="${escapeHtml(v.Num)}">${fav ? 'Unstar Route' : 'Star Route'}</button>` : ''}
-        <button class="btn btn--tinted btn--compact" type="button" data-copy-link="https://transit55.ca/${state.city}/map/?${v.Bus && v.Bus !== 'NA' ? `bus=${encodeURIComponent(v.Bus)}` : `route=${encodeURIComponent(v.Num)}`}">Copy Link</button>
+        <button class="btn btn--tinted btn--compact" type="button" data-copy-link="${escapeHtml(`${location.origin}/?city=${state.city}&route=${encodeURIComponent(v.Num || v.Bus || '')}`)}">Share Link</button>
       </div>
     `
   );
+
+  if (v.Block) {
+    fetch(`/api/block/${state.city}/${encodeURIComponent(v.Block)}`)
+      .then(r => r.json())
+      .then(data => {
+        const box = $('#placecard-block-preview');
+        if (!box) return;
+        const trips = data.trips || [];
+        const activeIdx = trips.findIndex(t => t.active || (v.Trip && t.id === String(v.Trip)));
+        const nextTrips = activeIdx >= 0 ? trips.slice(activeIdx, activeIdx + 3) : trips.slice(0, 3);
+        box.innerHTML = nextTrips.length
+          ? `<div class="t-caption-1 t-secondary" style="text-transform:uppercase;margin-bottom:6px;">Block #${escapeHtml(v.Block)} Sequence</div>` +
+            nextTrips.map((t, i) => `<div class="t-footnote" style="padding:2px 0;font-weight:${i === 0 ? '700' : '400'};">${i === 0 ? '● Now: ' : '→ Next: '}${escapeHtml(t.label)}</div>`).join('')
+          : `<span class="t-footnote t-secondary">No interlining trips listed for Block #${escapeHtml(v.Block)}.</span>`;
+      })
+      .catch(() => { const box = $('#placecard-block-preview'); if (box) box.remove(); });
+  }
 }
 
 async function openTripSheet(tripId) {
@@ -449,6 +686,34 @@ async function loadBlockExplorer() {
 function renderSaved() {
   const c = CITY_MAP[state.city];
   const cityFavs = state.favorites.filter(k => k.startsWith(`${state.city}:`));
+
+  const commuteCard = $('#saved-commute-card');
+  if (commuteCard) {
+    const pinnedRouteIds = cityFavs.filter(k => k.includes(':route:')).map(k => k.split(':')[2]);
+    const allVeh = Object.values(livePayload.vehicles || {});
+    const ctrainActive = ctrainPayload.activeTrains || [];
+    const linesHtml = pinnedRouteIds.map(rId => {
+      const buses = allVeh.filter(v => String(v.Num).toLowerCase() === rId.toLowerCase());
+      const trains = ctrainActive.filter(t => String(t.Num) === rId);
+      const total = buses.length + trains.length;
+      const onTime = buses.filter(v => classifyVehicle(v) === 'ontime').length;
+      return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:0.5px solid var(--separator);">
+        <span><strong>Route ${escapeHtml(rId)}</strong></span>
+        <span class="t-footnote t-secondary t-num">${total} active${buses.length ? ` (${onTime} on time)` : (trains.length ? ' (scheduled LRT)' : '')}</span>
+      </div>`;
+    }).join('');
+    commuteCard.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div>
+          <div class="t-caption-1 t-secondary" style="text-transform:uppercase;">My Commute · ${escapeHtml(c.name)}</div>
+          <div class="t-title-3">Live Route Pulse</div>
+        </div>
+        <button class="btn btn--tinted btn--compact" type="button" data-copy-link="${escapeHtml(`${location.origin}/?city=${state.city}&route=${encodeURIComponent(pinnedRouteIds.join(','))}`)}">Share Commute</button>
+      </div>
+      ${linesHtml || `<div class="t-subhead t-secondary">Star routes on the map to monitor them live here.</div>`}
+    `;
+  }
+
   $('#saved-count').textContent = `${cityFavs.length} saved`;
   $('#saved-list').innerHTML = cityFavs.length
     ? cityFavs.map(key => {
@@ -569,6 +834,8 @@ function switchCity(cityId) {
     routePolylineLayer?.clearLayers();
   }
   fetchLiveVehicles();
+  fetchCTrain();
+  fetchAlerts();
   renderSaved();
   if (state.view === 'fleet') loadFleet();
   showToast(`Switched to ${CITY_MAP[cityId].name}`);
@@ -584,6 +851,7 @@ function startTicker() {
     if (countdown <= 0) {
       countdown = state.refreshInterval;
       fetchLiveVehicles();
+      fetchCTrain();
     }
     $('#refresh-label').textContent = `${countdown}s`;
   }, 1000);
@@ -592,7 +860,13 @@ function startTicker() {
 sidebarCity.addEventListener('change', e => switchCity(e.target.value));
 toolbarCity.addEventListener('change', e => switchCity(e.target.value));
 garageSelect.addEventListener('change', e => { state.garageFilter = e.target.value; saveState(); renderLive(); });
-$('#refresh-btn').addEventListener('click', () => { countdown = state.refreshInterval; fetchLiveVehicles(); });
+$('#ctrain-toggle-btn')?.addEventListener('click', () => {
+  state.showCTrain = !state.showCTrain;
+  saveState();
+  renderLive();
+});
+$('#alerts-btn')?.addEventListener('click', openAlertsSheet);
+$('#refresh-btn').addEventListener('click', () => { countdown = state.refreshInterval; fetchLiveVehicles(); fetchCTrain(); });
 $('#prefs-btn').addEventListener('click', openPreferences);
 $('#locate-btn').addEventListener('click', () => {
   if (!navigator.geolocation || !map) return showToast('Geolocation unavailable');
@@ -682,6 +956,25 @@ document.addEventListener('click', e => {
   const favBtn = e.target.closest('[data-fav-route]');
   if (favBtn) return toggleFav('route', favBtn.dataset.favRoute, `Route ${favBtn.dataset.favRoute}`);
 
+  const followBtn = e.target.closest('[data-follow-unit]');
+  if (followBtn) {
+    const uid = followBtn.dataset.followUnit;
+    followedVehicleId = followedVehicleId === uid ? null : uid;
+    followBtn.textContent = followedVehicleId ? 'Following' : 'Follow Bus';
+    followBtn.className = `btn ${followedVehicleId ? 'btn--prominent' : 'btn--tinted'} btn--compact`;
+    showToast(followedVehicleId ? 'Map camera locked onto vehicle' : 'Stopped following vehicle');
+    return;
+  }
+
+  const ctrainBlocksBtn = e.target.closest('[data-open-ctrain-blocks]');
+  if (ctrainBlocksBtn) {
+    const r = ctrainBlocksBtn.dataset.openCtrainBlocks;
+    $('#block-route-input').value = r;
+    closeSheet();
+    switchView('blocks');
+    return loadBlockExplorer();
+  }
+
   const copyBtn = e.target.closest('[data-copy-link]');
   if (copyBtn) {
     navigator.clipboard?.writeText(copyBtn.dataset.copyLink).catch(() => {});
@@ -748,4 +1041,6 @@ initMap();
 switchView(state.view);
 renderSaved();
 fetchLiveVehicles();
+fetchCTrain();
+fetchAlerts();
 startTicker();

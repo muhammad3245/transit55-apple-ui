@@ -94,12 +94,15 @@
                 <h1 id="live-heading" class="t-large-title" style="margin:0;">Live Map</h1>
                 <p id="live-subtitle" class="page-subtitle">Connecting to live Transit55 telemetry…</p>
               </div>
-              <div class="segmented" role="group" aria-label="Schedule adherence filter">
-                <button data-status="all" aria-pressed="true">All</button>
-                <button data-status="ontime" aria-pressed="false">● On Time</button>
-                <button data-status="early" aria-pressed="false">▲ Early</button>
-                <button data-status="late" aria-pressed="false">■ Late</button>
-                <button data-status="ghost" aria-pressed="false">○ Ghost</button>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <button id="alerts-btn" class="btn btn--tinted btn--compact hidden" type="button" style="color:var(--late-fg);background:var(--late-bg);"></button>
+                <div class="segmented" role="group" aria-label="Schedule adherence filter">
+                  <button data-status="all" aria-pressed="true">All</button>
+                  <button data-status="ontime" aria-pressed="false">● On Time</button>
+                  <button data-status="early" aria-pressed="false">▲ Early</button>
+                  <button data-status="late" aria-pressed="false">■ Late</button>
+                  <button data-status="ghost" aria-pressed="false">○ Ghost</button>
+                </div>
               </div>
             </div>
 
@@ -113,7 +116,8 @@
                     <span id="feed-dot" style="width:8px;height:8px;border-radius:50%;background:var(--green);" aria-hidden="true"></span>
                     <span id="feed-status-text">Live Feed</span>
                   </div>
-                  <div style="display:flex;gap:6px;align-items:center;">
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <button id="ctrain-toggle-btn" class="btn btn--tinted btn--compact glass hidden" type="button" aria-pressed="true" title="Toggle CTrain Red (201) & Blue (202) lines">CTrain</button>
                     <select id="garage-filter" class="select-pill glass" style="min-height:36px;" aria-label="Filter by garage">
                       <option value="all">All Garages</option>
                     </select>
@@ -185,9 +189,11 @@
             <div class="page-header">
               <div>
                 <h1 id="saved-heading" class="t-large-title" style="margin:0;">Saved</h1>
-                <p class="page-subtitle">Pinned routes, units, and recent searches.</p>
+                <p class="page-subtitle">My Commute live summary, pinned routes, and recent searches.</p>
               </div>
             </div>
+
+            <div id="saved-commute-card" class="card"></div>
 
             <div class="list-section-header">
               <span>Pinned Items</span>

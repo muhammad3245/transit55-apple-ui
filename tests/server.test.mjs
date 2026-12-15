@@ -15,6 +15,8 @@ import {
   parseBlockExplorerHtml
 } from '../server/parsers.mjs';
 import vercelHandler from '../api/handler.mjs';
+import { parseVisTimeToMinutes, interpolateCTrainTrip, buildMergedStations } from '../server/ctrain.mjs';
+import { decodeGtfsRtAlerts } from '../server/gtfs-alerts.mjs';
 
 test('core city validation covers all 6 Canadian cities', () => {
   for (const c of ['calgary', 'edmonton', 'hamilton', 'mississauga', 'brampton', 'saskatoon']) {
@@ -109,4 +111,41 @@ test('Vercel serverless handler routes rewritten /api/cities and /shared/core.mj
   await vercelHandler({ url: '/api/handler?__path=/shared/core.mjs', headers: { host: 'example.vercel.app' } }, r2);
   assert.equal(r2.result().statusCode, 200);
   assert.ok(r2.result().body.includes('export const CITIES'));
+});
+
+test('CTrain schedule interpolation locates active Red and Blue Line trains cleanly', () => {
+  assert.equal(parseVisTimeToMinutes('December 15, 2026, 4:25 am'), 265);
+  assert.equal(parseVisTimeToMinutes('December 15, 2026, 5:10 pm'), 1030);
+  const train = interpolateCTrainTrip('201', {
+    id: '73886748',
+    group: '7106411',
+    start: 'December 15, 2026, 4:25 am',
+    end: 'December 15, 2026, 5:22 am',
+    label: 'TUSCANY 4:25-5:22'
+  }, 293);
+  assert.ok(train);
+  assert.equal(train.Num, '201');
+  assert.equal(train.isCTrain, true);
+  assert.ok(train.Lat > 50.89 && train.Lat < 51.14);
+  assert.ok(buildMergedStations().length >= 44);
+});
+
+test('GTFS-RT alert decoder extracts FeedEntity header and route IDs from protobuf bytes', () => {
+  const txt = Buffer.from('Route 1 detour', 'utf8');
+  const trans = Buffer.concat([Buffer.from([0x0a, txt.length]), txt]);
+  const transStr = Buffer.concat([Buffer.from([0x0a, trans.length]), trans]);
+  const routeId = Buffer.from('1', 'utf8');
+  const ie = Buffer.concat([Buffer.from([0x2a, routeId.length]), routeId]);
+  const alertMsg = Buffer.concat([
+    Buffer.from([0x2a, ie.length]), ie,
+    Buffer.from([0x38, 0x04]),
+    Buffer.from([0x52, transStr.length]), transStr
+  ]);
+  const ent = Buffer.concat([Buffer.from([0x0a, 1, 0x31]), Buffer.from([0x2a, alertMsg.length]), alertMsg]);
+  const feed = Buffer.concat([Buffer.from([0x12, ent.length]), ent]);
+  const decoded = decodeGtfsRtAlerts(feed);
+  assert.equal(decoded.length, 1);
+  assert.deepEqual(decoded[0].routes, ['1']);
+  assert.equal(decoded[0].effect, 'DETOUR');
+  assert.equal(decoded[0].header, 'Route 1 detour');
 });
