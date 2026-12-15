@@ -71,12 +71,12 @@ export function parseBusesIndexHtml(html, city) {
 
 export function parseBusModelHtml(html) {
   const units = [];
-  const rowRegex = /<a[^>]+href="([^"]*\/bus\/([^"/?]+))"[^>]*>([\s\S]*?)<\/a>/gi;
+  const rowRegex = /<a[^>]+href=['"]([^'"]*\/bus\/([^'"/?]+))['"][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = rowRegex.exec(html)) !== null) {
     const id = m[2];
     const body = m[3];
-    const labelMatch = body.match(/<div[^>]*class="[^"]*ui[^"]*label[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const labelMatch = body.match(/<div[^>]*class=['"][^'"]*ui[^'"]*label[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i);
     const badge = labelMatch ? stripTags(labelMatch[1]) : '';
     const text = stripTags(body);
     units.push({ id, badge, summary: text });
@@ -107,11 +107,11 @@ export function parseTripHtml(html) {
 
 export function parseBlockHtml(html) {
   const trips = [];
-  const tripRegex = /<a[^>]+href="([^"]*\/trip\/([^"/?]+))"[^>]*>([\s\S]*?)<\/a>/gi;
+  const tripRegex = /<a[^>]+href=['"]([^'"]*\/trip\/([^'"/?]+))['"][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = tripRegex.exec(html)) !== null) {
     const id = m[2];
-    const active = /active/i.test(m[0]);
+    const active = /active|#d0e9c6|color:\s*green/i.test(m[0]);
     trips.push({
       id,
       active,
